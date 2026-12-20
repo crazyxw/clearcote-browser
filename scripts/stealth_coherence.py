@@ -44,6 +44,12 @@ The checks (all self-referential)
   canvas-subrect-consistency
                        overlapping pixels agree between full and sub-rectangle
                        getImageData reads.
+  canvas-single-pixel-export-consistency
+                       adding one black fillRect pixel changes only that pixel;
+                       full/subrect reads and PNG/toBlob decodes agree bytewise.
+  canvas-white-repeat-export
+                       a white fill stays exactly white across repeated reads
+                       and PNG exports; repeated text/curve draws are identical.
   webgl-readback-flat-uniform
                        one WebGL clear reads back as exactly one colour.
   webgl-readpixels-vs-todataurl
@@ -99,12 +105,14 @@ PAGE_HTML = "<!doctype html><html><head><meta charset=utf-8><title>coherence</ti
 # KNOWN_GAP starts passing, MOVE it into REQUIRED (the gate will tell you to).
 REQUIRED = {
     "webgl-webgpu-vendor-match",
-    # Release-blocking rendering invariants: five of the six cross-checks from the 2026-10-11
-    # binary audit (the sixth, webgl2-pbo-readback-vs-readpixels, is a KNOWN_GAP below).
+    # Release-blocking Canvas2D and WebGL/WebGPU rendering invariants. The
+    # WebGL2 PBO cross-check remains a KNOWN_GAP below until a build passes it.
     # A missing surface is a coverage failure here, not a pass: a release gate
     # must prove the invariant rather than silently decline it.
     "canvas-flat-fill-uniform",
     "canvas-subrect-consistency",
+    "canvas-single-pixel-export-consistency",
+    "canvas-white-repeat-export",
     "webgl-readback-flat-uniform",
     "webgl-readpixels-vs-todataurl",
     "webgl-webgpu-readback-agree",
@@ -202,6 +210,104 @@ RENDER_PROBE_JS = r"""async () => {
     }
     return { channels: a.length, diffs, maxDelta };
   };
+
+  const decodePng = async (url, width, height) => {
+    const img = new Image();
+    const loaded = await new Promise(resolve => {
+      let done = false;
+      const finish = value => { if (!done) { done = true; resolve(value); } };
+      img.onload = () => finish(true);
+      img.onerror = () => finish(false);
+      img.src = url;
+      setTimeout(() => finish(false), 3000);
+    });
+    if (!loaded) throw new Error('PNG decode failed');
+    if (img.naturalWidth !== width || img.naturalHeight !== height) {
+      throw new Error('PNG dimensions changed');
+    }
+    const c = document.createElement('canvas'); c.width = width; c.height = height;
+    const x = c.getContext('2d', {willReadFrequently:true});
+    if (!x) throw new Error('2D decode context unavailable');
+    x.drawImage(img, 0, 0);
+    return x.getImageData(0, 0, width, height).data;
+  };
+  const toBlob = c => new Promise((resolve, reject) => {
+    c.toBlob(blob => blob ? resolve(blob) : reject(new Error('empty PNG blob')), 'image/png');
+  });
+
+  const canvasDifferential = await (async () => {
+    try {
+      const W=128,H=128,S={x:32,y:32,w:64,h:64};
+      const white = () => {
+        const c=document.createElement('canvas');c.width=W;c.height=H;
+        const x=c.getContext('2d');if(!x)throw new Error('2D context unavailable');
+        x.fillStyle='#fff';x.fillRect(0,0,W,H);return {c,x};
+      };
+      const clean=white(),marked=white();
+      marked.x.fillStyle='#000';marked.x.fillRect(0,0,1,1);
+      const a=clean.x.getImageData(0,0,W,H).data;
+      const b=marked.x.getImageData(0,0,W,H).data;
+      let cleanNonWhite=0,changedOutsideMarker=0,markedNonWhiteOutsideMarker=0;
+      const isWhite=(d,i)=>d[i]===255&&d[i+1]===255&&d[i+2]===255&&d[i+3]===255;
+      for(let p=0;p<W*H;p++){
+        const i=p*4;if(!isWhite(a,i))cleanNonWhite++;
+        if(p===0)continue;
+        let changed=false;for(let ch=0;ch<4;ch++)if(a[i+ch]!==b[i+ch])changed=true;
+        if(changed)changedOutsideMarker++;
+        if(!isWhite(b,i))markedNonWhiteOutsideMarker++;
+      }
+      const sub=marked.x.getImageData(S.x,S.y,S.w,S.h).data;
+      let subregionCompared=0,subregionMismatched=0;
+      for(let y=0;y<S.h;y++)for(let x=0;x<S.w;x++)for(let ch=0;ch<4;ch++){
+        const ai=((S.y+y)*W+S.x+x)*4+ch,bi=(y*S.w+x)*4+ch;
+        subregionCompared++;if(b[ai]!==sub[bi])subregionMismatched++;
+      }
+      const dataUrl=compare(b,await decodePng(marked.c.toDataURL('image/png'),W,H));
+      const objectUrl=URL.createObjectURL(await toBlob(marked.c));
+      let blob;
+      try{blob=compare(b,await decodePng(objectUrl,W,H));}finally{URL.revokeObjectURL(objectUrl);}
+      const offscreen=new OffscreenCanvas(W,H),ox=offscreen.getContext('2d');
+      if(!ox)throw new Error('OffscreenCanvas 2D context unavailable');
+      ox.fillStyle='#fff';ox.fillRect(0,0,W,H);ox.fillStyle='#000';ox.fillRect(0,0,1,1);
+      const offscreenRaw=compare(b,ox.getImageData(0,0,W,H).data);
+      const offscreenUrl=URL.createObjectURL(await offscreen.convertToBlob({type:'image/png'}));
+      let offscreenBlob;
+      try{offscreenBlob=compare(b,await decodePng(offscreenUrl,W,H));}
+      finally{URL.revokeObjectURL(offscreenUrl);}
+      return {supported:true,cleanNonWhite,markerPixel:Array.from(b.slice(0,4)),
+        changedOutsideMarker,markedNonWhiteOutsideMarker,subregionCompared,
+        subregionMismatched,dataUrl,blob,offscreenRaw,offscreenBlob};
+    }catch(e){return {supported:false,error:String(e)};}
+  })();
+
+  const canvasRepeat = await (async () => {
+    try {
+      const W=64,H=64,c=document.createElement('canvas');c.width=W;c.height=H;
+      const x=c.getContext('2d');if(!x)throw new Error('2D context unavailable');
+      x.fillStyle='#fff';x.fillRect(0,0,W,H);
+      const first=x.getImageData(0,0,W,H).data,second=x.getImageData(0,0,W,H).data;
+      let nonWhite=0;for(let i=0;i<first.length;i+=4){
+        if(first[i]!==255||first[i+1]!==255||first[i+2]!==255||first[i+3]!==255)nonWhite++;
+      }
+      const firstUrl=c.toDataURL('image/png'),secondUrl=c.toDataURL('image/png');
+      const decoded=compare(first,await decodePng(firstUrl,W,H));
+      const draw=()=>{
+        const d=document.createElement('canvas');d.width=160;d.height=80;
+        const q=d.getContext('2d');q.font='18px sans-serif';q.fillStyle='#245';
+        q.fillText('Canvas coherence 0123',7,24);q.strokeStyle='#a30';q.lineWidth=2;
+        q.direction='rtl';q.fillText('مرحبا Canvas',150,43);q.direction='ltr';
+        q.beginPath();q.moveTo(8,60);q.quadraticCurveTo(45,20,80,58);
+        q.bezierCurveTo(100,75,125,25,150,50);q.stroke();
+        q.beginPath();q.arc(130,25,14,0,Math.PI*1.6);q.stroke();return d;
+      };
+      const da=draw(),db=draw();
+      const drawRepeat=compare(da.getContext('2d').getImageData(0,0,160,80).data,
+        db.getContext('2d').getImageData(0,0,160,80).data);
+      return {supported:true,nonWhite,repeatRead:compare(first,second),
+        pngEqual:firstUrl===secondUrl,decoded,drawRepeat,
+        drawRepeatPngEqual:da.toDataURL('image/png')===db.toDataURL('image/png')};
+    }catch(e){return {supported:false,error:String(e)};}
+  })();
 
   const canvasFlat = (() => {
     try {
@@ -304,7 +410,8 @@ RENDER_PROBE_JS = r"""async () => {
     }catch(e){return {supported:false,error:String(e)};}
   })();
 
-  return {canvasFlat,canvasSubrect,webglFlat,webglExits,webglPbo,webgpuFlat};
+  return {canvasFlat,canvasSubrect,canvasDifferential,canvasRepeat,
+    webglFlat,webglExits,webglPbo,webgpuFlat};
 }"""
 
 
@@ -390,10 +497,14 @@ def evaluate(a, b):
                        f"{'Windows' if ua_win else 'a non-Windows OS'}"
                        + ("" if crlf == ua_win else ": the build OS shows through the persona (needs patch 1056)")))
 
-    # Six pixel/readback invariants (see REQUIRED / KNOWN_GAPS). Unsupported/missing data is
+    # Pixel/readback invariants (see REQUIRED / KNOWN_GAPS). Unsupported/missing data is
     # deliberately a failure: CI must exercise every protected path before a
     # release, not turn a lost API or broken runner into a green build.
     rc = a.get("renderCrossChecks", {})
+
+    def exact_pixels(value):
+        return bool(isinstance(value, dict) and value.get("channels", 0) > 0 and
+                    value.get("diffs") == 0 and value.get("maxDelta") == 0)
 
     flat = rc.get("canvasFlat")
     flat_runs = flat.get("runs", []) if isinstance(flat, dict) else []
@@ -409,6 +520,33 @@ def evaluate(a, b):
     checks.append(("canvas-subrect-consistency", sub_ok,
                    f"all {sub.get('compared')} overlapping channels agree" if sub_ok
                    else f"unsupported or inconsistent sub-rectangle readback: {sub}"))
+
+    diff = rc.get("canvasDifferential")
+    diff = diff if isinstance(diff, dict) else {}
+    differential_ok = bool(
+        diff.get("supported") and diff.get("cleanNonWhite") == 0 and
+        diff.get("markerPixel") == [0, 0, 0, 255] and
+        diff.get("changedOutsideMarker") == 0 and
+        diff.get("markedNonWhiteOutsideMarker") == 0 and
+        diff.get("subregionCompared", 0) > 0 and
+        diff.get("subregionMismatched") == 0 and
+        exact_pixels(diff.get("dataUrl")) and exact_pixels(diff.get("blob")) and
+        exact_pixels(diff.get("offscreenRaw")) and
+        exact_pixels(diff.get("offscreenBlob")))
+    checks.append(("canvas-single-pixel-export-consistency", differential_ok,
+                   "one marked pixel only; full/subrect/getImageData/PNG/Blob agree exactly"
+                   if differential_ok else f"single-pixel or Canvas2D export divergence: {diff}"))
+
+    repeat = rc.get("canvasRepeat")
+    repeat = repeat if isinstance(repeat, dict) else {}
+    repeat_ok = bool(
+        repeat.get("supported") and repeat.get("nonWhite") == 0 and
+        exact_pixels(repeat.get("repeatRead")) and repeat.get("pngEqual") is True and
+        exact_pixels(repeat.get("decoded")) and exact_pixels(repeat.get("drawRepeat")) and
+        repeat.get("drawRepeatPngEqual") is True)
+    checks.append(("canvas-white-repeat-export", repeat_ok,
+                   "white pixels and repeated reads/exports/draws are byte-identical"
+                   if repeat_ok else f"non-white, unstable, or divergent Canvas2D output: {repeat}"))
 
     gl_flat = rc.get("webglFlat")
     gl_flat_ok = bool(isinstance(gl_flat, dict) and gl_flat.get("supported") and gl_flat.get("distinct") == 1)
@@ -603,6 +741,22 @@ def selftest():
                 {"distinct": 1, "off": 0}, {"distinct": 1, "off": 0},
             ]},
             "canvasSubrect": {"supported": True, "compared": 1024, "mismatched": 0},
+            "canvasDifferential": {
+                "supported": True, "cleanNonWhite": 0, "markerPixel": [0, 0, 0, 255],
+                "changedOutsideMarker": 0, "markedNonWhiteOutsideMarker": 0,
+                "subregionCompared": 16384, "subregionMismatched": 0,
+                "dataUrl": {"channels": 65536, "diffs": 0, "maxDelta": 0},
+                "blob": {"channels": 65536, "diffs": 0, "maxDelta": 0},
+                "offscreenRaw": {"channels": 65536, "diffs": 0, "maxDelta": 0},
+                "offscreenBlob": {"channels": 65536, "diffs": 0, "maxDelta": 0},
+            },
+            "canvasRepeat": {
+                "supported": True, "nonWhite": 0, "pngEqual": True,
+                "repeatRead": {"channels": 16384, "diffs": 0, "maxDelta": 0},
+                "decoded": {"channels": 16384, "diffs": 0, "maxDelta": 0},
+                "drawRepeat": {"channels": 51200, "diffs": 0, "maxDelta": 0},
+                "drawRepeatPngEqual": True,
+            },
             "webglFlat": {"supported": True, "distinct": 1},
             "webglExits": {"supported": True, "channels": 4096, "diffs": 0},
             "webglPbo": {"supported": True, "channels": 4096, "diffs": 0},
@@ -614,7 +768,8 @@ def selftest():
     expected = (
         "measuretext-grid", "worker-vs-main", "bcr-vs-range", "origin-invariant",
         "webgl-webgpu-vendor-match", "canvas-flat-fill-uniform",
-        "canvas-subrect-consistency", "webgl-readback-flat-uniform",
+        "canvas-subrect-consistency", "canvas-single-pixel-export-consistency",
+        "canvas-white-repeat-export", "webgl-readback-flat-uniform",
         "webgl-readpixels-vs-todataurl", "webgl2-pbo-readback-vs-readpixels",
         "webgl-webgpu-readback-agree", "blob-native-endings-vs-ua",
     )
@@ -631,6 +786,8 @@ def selftest():
     bad["blobNativeSize"] = 3                              # LF from a build claiming Windows
     bad["renderCrossChecks"]["canvasFlat"]["runs"][0]["distinct"] = 2
     bad["renderCrossChecks"]["canvasSubrect"]["mismatched"] = 1
+    bad["renderCrossChecks"]["canvasDifferential"]["changedOutsideMarker"] = 1
+    bad["renderCrossChecks"]["canvasRepeat"]["pngEqual"] = False
     bad["renderCrossChecks"]["webglFlat"]["distinct"] = 2
     bad["renderCrossChecks"]["webglExits"]["diffs"] = 1
     bad["renderCrossChecks"]["webglPbo"]["diffs"] = 1

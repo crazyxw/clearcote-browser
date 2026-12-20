@@ -41,6 +41,8 @@ of the tell shipping**.
 | `webgl-webgpu-vendor-match` | WebGPU adapter vendor agrees with the WebGL `UNMASKED_VENDOR` family | GPU identity spoofed on one surface but not the other |
 | `canvas-flat-fill-uniform` | two text-conditioned flat fills read back as exactly the written colours | sparse or position-keyed Canvas noise changes pixels on readback |
 | `canvas-subrect-consistency` | overlapping pixels agree between full and windowed `getImageData` calls | noise is indexed by offset in the returned buffer instead of canvas coordinates |
+| `canvas-single-pixel-export-consistency` | one black `fillRect` pixel changes no other pixel; full/subrect reads and PNG/`toBlob`/`OffscreenCanvas.convertToBlob` decodes agree bytewise | readback/export noise depends on request shape or API, or a single draw perturbs unrelated pixels |
+| `canvas-white-repeat-export` | white pixels stay exactly white; repeated reads/PNGs and independent text/curve draws are byte-identical | export-time noise is non-idempotent or drawing advances shared random state |
 | `webgl-readback-flat-uniform` | one `glClear` reads back as one colour | WebGL readback noise makes a uniform framebuffer non-uniform |
 | `webgl-readpixels-vs-todataurl` | direct WebGL pixels equal a lossless PNG round-trip of the same framebuffer | only one WebGL export path is perturbed |
 | `webgl2-pbo-readback-vs-readpixels` | direct WebGL2 readback equals the `PIXEL_PACK_BUFFER` path | the direct path is perturbed while the GPU-buffer path leaks the unmodified bytes |
@@ -82,12 +84,14 @@ forward the instant it lands.
 | `measuretext-grid` | measureText perturbation set to factor 0 (patch `060`): metrics are truthful and on the 1/512 grid. Entropy comes from the spoofed font set, not a sub-grid scale. |
 | `worker-vs-main` | with the metric scale gone, the main thread returns the same truthful metrics as an `OffscreenCanvas` worker (patch `060`). |
 | `bcr-vs-range` | clientRects offset mechanism **removed outright** (patch `050`): `getBoundingClientRect` and `Range` rects agree and stay on-grid. It had been neutered to factor 0, but the zeroing was skipped under `--disable-fingerprint-noise` while the members kept their multiplicative-era default of `1`, so that flag shifted every rect by +1.0px — and non-uniformly, since only the `element.cc` sites honoured the absolutely-positioned exemption. Deleting the mechanism removes the bug and the bug class: client rects are an *output* of fonts + DPR + viewport, never an input. |
+| `canvas-single-pixel-export-consistency` | Canvas2D LSB readback/export noise removed (patch `221`). A single `fillRect` pixel changes only itself, and every full/subrect/PNG/Blob view reads the same final backing store. |
+| `canvas-white-repeat-export` | draw-time text/curve perturbation is stateless and all Canvas2D exit noise is gone (patch `221`), so white fills, repeated reads/exports and repeated draws remain byte-identical. |
 
 These are now `REQUIRED` — a regression fails the build.
 
 ### Rendering release blockers
 
-Five of the six Canvas/WebGL/WebGPU rows above are unconditionally `REQUIRED`;
+Seven of the eight Canvas/WebGL/WebGPU rows above are unconditionally `REQUIRED`;
 `webgl2-pbo-readback-vs-readpixels` is a tracked known gap (below) until a build passes it. Unlike
 the public audit, CI does not turn a missing context, failed PNG decode, absent
 WebGL2 PBO path, or unavailable WebGPU adapter into a passing N/A result. A

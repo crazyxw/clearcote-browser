@@ -1,0 +1,1021 @@
+Clearcote: replace Canvas2D export noise with draw-time geometry jitter.
+
+Apply text and curve fingerprinting before rasterization instead of modifying
+pixels at getImageData/PNG/Blob exits. Glyph offsets are statelessly keyed by
+the identity/site seed, glyph id and original absolute position, combining the
+actual DrawTextBlobs run origin with each blob-local offset. Bidi reordering,
+subruns, shaping caches and worker scheduling therefore cannot reset positions
+or advance a shared random stream. Arc radii and curve control points use
+path-local geometry keys; cubic controls are checked independently so symmetric
+S curves do not cancel. Rectangles, flat fills and straight lines stay natural.
+
+Canvas2D readback and encoding return the final backing store unchanged. Only
+Canvas2D callers suppress legacy encoder noise; WebGL/other contexts and
+unrelated encoder users retain their existing behavior. An enabled Canvas
+Bridge disables local synthetic geometry noise so remote and local-fallback
+rendering use the same natural draw commands.
+
+--- a/components/ungoogled/BUILD.gn
++++ b/components/ungoogled/BUILD.gn
+@@ -4,6 +4,8 @@
+ 
+ component("ungoogled_switches") {
+   sources = [
++    "canvas_prerender.cc",
++    "canvas_prerender.h",
+     "farble_seed.cc",
+     "farble_seed.h",
+     "fingerprint_data.h",
+--- /dev/null
++++ b/components/ungoogled/canvas_prerender.cc
+@@ -0,0 +1,282 @@
++#include "components/ungoogled/canvas_prerender.h"
++
++#include <algorithm>
++#include <cmath>
++
++#include "base/command_line.h"
++#include "components/ungoogled/farble_seed.h"
++#include "components/ungoogled/ungoogled_switches.h"
++
++namespace ungoogled {
++namespace {
++
++constinit thread_local bool g_text_jitter_active = false;
++constinit thread_local uint64_t g_text_jitter_seed = 0;
++constinit thread_local float g_text_run_origin_x = 0.0f;
++constinit thread_local float g_text_run_origin_y = 0.0f;
++
++uint64_t Mix(uint64_t x) {
++  x = (x ^ (x >> 30)) * 0xBF58476D1CE4E5B9ULL;
++  x = (x ^ (x >> 27)) * 0x94D049BB133111EBULL;
++  return x ^ (x >> 31);
++}
++
++void MixInto(uint64_t& state, uint64_t value) {
++  state = Mix(state ^ (value + 0x9E3779B97F4A7C15ULL));
++}
++
++int64_t Quantize(float value) {
++  if (!std::isfinite(value)) {
++    return 0;
++  }
++  constexpr double kLimit = 4503599627370496.0;  // 2^52
++  const double scaled = std::clamp(
++      std::round(static_cast<double>(value) * 256.0), -kLimit, kLimit);
++  return static_cast<int64_t>(scaled);
++}
++
++double Unit(uint64_t seed) {
++  return static_cast<double>(Mix(seed) >> 11) *
++         (1.0 / static_cast<double>(1ULL << 53));
++}
++
++float SignedMagnitude(uint64_t seed) {
++  const double magnitude = 0.12 + 0.18 * Unit(seed);
++  const double sign = Unit(Mix(seed)) < 0.5 ? -1.0 : 1.0;
++  return static_cast<float>(sign * magnitude);
++}
++
++constexpr float kMinBulgePx = 0.25f;
++constexpr float kMinChordPx = 1e-3f;
++
++float SegmentJitter(uint64_t site_seed,
++                    size_t verb_index,
++                    const float* xy,
++                    size_t start,
++                    size_t c0,
++                    size_t c1,
++                    size_t end) {
++  uint64_t seed = site_seed ^ 0x4C6F4E7D2A19B853ULL;
++  MixInto(seed, static_cast<uint64_t>(verb_index));
++  for (size_t point : {start, c0, c1, end}) {
++    MixInto(seed, static_cast<uint64_t>(Quantize(xy[point * 2])));
++    MixInto(seed, static_cast<uint64_t>(Quantize(xy[point * 2 + 1])));
++  }
++  return SignedMagnitude(seed);
++}
++
++bool BendSegment(float* xy,
++                 size_t start,
++                 size_t c0,
++                 size_t c1,
++                 size_t end,
++                 float k,
++                 float d) {
++  const float x0 = xy[start * 2], y0 = xy[start * 2 + 1];
++  const float x1 = xy[end * 2], y1 = xy[end * 2 + 1];
++  const float cx = (xy[c0 * 2] + xy[c1 * 2]) * 0.5f;
++  const float cy = (xy[c0 * 2 + 1] + xy[c1 * 2 + 1]) * 0.5f;
++  const float chord_x = x1 - x0, chord_y = y1 - y0;
++  const float chord_len = std::hypot(chord_x, chord_y);
++  if (!(chord_len >= kMinChordPx)) {
++    return false;
++  }
++  const float bulge0 =
++      std::fabs(chord_x * (xy[c0 * 2 + 1] - y0) - chord_y * (xy[c0 * 2] - x0)) /
++      chord_len;
++  const float bulge1 = c1 == c0 ? bulge0
++                                : std::fabs(chord_x * (xy[c1 * 2 + 1] - y0) -
++                                            chord_y * (xy[c1 * 2] - x0)) /
++                                      chord_len;
++  // Opposite cubic control-point displacements must not cancel each other.
++  if (!std::isfinite(bulge0) || !std::isfinite(bulge1) ||
++      !(bulge0 >= kMinBulgePx || bulge1 >= kMinBulgePx)) {
++    return false;
++  }
++  const float mid_x = (x0 + x1) * 0.5f, mid_y = (y0 + y1) * 0.5f;
++  float vx = cx - mid_x;
++  float vy = cy - mid_y;
++  float vlen = std::hypot(vx, vy);
++  if (!(vlen > 0.0f) && c0 != c1) {
++    // A symmetric S-shaped cubic has a zero control-point mean. Use its first
++    // off-chord control point to choose a stable bend direction instead.
++    vx = xy[c0 * 2] - mid_x;
++    vy = xy[c0 * 2 + 1] - mid_y;
++    vlen = std::hypot(vx, vy);
++  }
++  if (!(vlen > 0.0f) || !std::isfinite(vlen)) {
++    return false;
++  }
++  const float limit = 0.5f * vlen;
++  const float shift = std::clamp(k * d, -limit, limit);
++  const float sx = shift * vx / vlen, sy = shift * vy / vlen;
++  xy[c0 * 2] += sx;
++  xy[c0 * 2 + 1] += sy;
++  if (c1 != c0) {
++    xy[c1 * 2] += sx;
++    xy[c1 * 2 + 1] += sy;
++  }
++  return true;
++}
++
++}  // namespace
++
++bool CanvasPrerenderNoiseEnabled() {
++  const base::CommandLine* cmd = base::CommandLine::ForCurrentProcess();
++  return cmd && cmd->HasSwitch(switches::kFingerprint) &&
++         !cmd->HasSwitch("cc-no-farble") && CanvasNoiseEnabled();
++}
++
++ScopedCanvasTextJitter::ScopedCanvasTextJitter(
++    std::optional<uint64_t> site_seed)
++    : prev_active_(g_text_jitter_active), prev_seed_(g_text_jitter_seed) {
++  g_text_jitter_active = site_seed.has_value();
++  if (site_seed) {
++    g_text_jitter_seed = *site_seed ^ 0xE2B7A49D35C61F0BULL;
++  }
++}
++
++ScopedCanvasTextJitter::~ScopedCanvasTextJitter() {
++  g_text_jitter_active = prev_active_;
++  g_text_jitter_seed = prev_seed_;
++}
++
++ScopedCanvasTextRunOrigin::ScopedCanvasTextRunOrigin(float x, float y)
++    : prev_x_(g_text_run_origin_x), prev_y_(g_text_run_origin_y) {
++  g_text_run_origin_x = x;
++  g_text_run_origin_y = y;
++}
++
++ScopedCanvasTextRunOrigin::~ScopedCanvasTextRunOrigin() {
++  g_text_run_origin_x = prev_x_;
++  g_text_run_origin_y = prev_y_;
++}
++
++void MaybeJitterCanvasGlyphX(const uint16_t* glyphs,
++                             float* positions,
++                             size_t glyph_count,
++                             size_t stride,
++                             bool is_regular_rotation) {
++  if (!g_text_jitter_active || !is_regular_rotation || !glyphs || !positions ||
++      glyph_count == 0 || (stride != 1 && stride != 2)) {
++    return;
++  }
++  for (size_t i = 0; i < glyph_count; ++i) {
++    const size_t offset = i * stride;
++    const float local_y = stride == 2 ? positions[offset + 1] : 0.0f;
++    const float absolute_x = g_text_run_origin_x + positions[offset];
++    const float absolute_y = g_text_run_origin_y + local_y;
++    uint64_t key = g_text_jitter_seed;
++    MixInto(key, static_cast<uint64_t>(glyphs[i]));
++    MixInto(key, static_cast<uint64_t>(Quantize(absolute_x)));
++    MixInto(key, static_cast<uint64_t>(Quantize(absolute_y)));
++    positions[offset] += static_cast<float>(Unit(key) - 0.5);
++  }
++}
++
++float CanvasArcJitter(uint64_t site_seed,
++                      float x,
++                      float y,
++                      float radius,
++                      float start_angle,
++                      float sweep_angle) {
++  uint64_t seed = site_seed ^ 0x4C6F4E7D2A19B853ULL;
++  for (float value : {x, y, radius, start_angle, sweep_angle}) {
++    MixInto(seed, static_cast<uint64_t>(Quantize(value)));
++  }
++  return SignedMagnitude(seed);
++}
++
++bool JitterCurveControlPoints(uint64_t site_seed,
++                              float* xy,
++                              size_t point_count,
++                              const uint8_t* verbs,
++                              size_t verb_count,
++                              const float* conic_weights,
++                              size_t conic_count) {
++  if (!xy || !verbs || point_count == 0 || verb_count == 0 ||
++      verbs[0] != kCanvasPathVerbMove) {
++    return false;
++  }
++
++  size_t need_points = 0, need_weights = 0;
++  for (size_t i = 0; i < verb_count; ++i) {
++    switch (verbs[i]) {
++      case kCanvasPathVerbMove:
++      case kCanvasPathVerbLine:
++        need_points += 1;
++        break;
++      case kCanvasPathVerbQuad:
++        need_points += 2;
++        break;
++      case kCanvasPathVerbConic:
++        need_points += 2;
++        need_weights += 1;
++        break;
++      case kCanvasPathVerbCubic:
++        need_points += 3;
++        break;
++      case kCanvasPathVerbClose:
++        break;
++      default:
++        return false;
++    }
++  }
++  if (need_points != point_count || need_weights != conic_count ||
++      (conic_count > 0 && !conic_weights)) {
++    return false;
++  }
++
++  bool changed = false;
++  size_t p = 0, w = 0;
++  for (size_t i = 0; i < verb_count; ++i) {
++    size_t start = 0, c0 = 0, c1 = 0, end = 0;
++    float multiplier = 0.0f;
++    bool is_curve = true;
++    switch (verbs[i]) {
++      case kCanvasPathVerbMove:
++      case kCanvasPathVerbLine:
++        p += 1;
++        is_curve = false;
++        break;
++      case kCanvasPathVerbQuad:
++        start = p - 1;
++        c0 = c1 = p;
++        end = p + 1;
++        multiplier = 2.0f;
++        break;
++      case kCanvasPathVerbConic: {
++        const float weight = conic_weights[w++];
++        if (!(weight > 0.0f) || !std::isfinite(weight)) {
++          p += 2;
++          is_curve = false;
++          break;
++        }
++        start = p - 1;
++        c0 = c1 = p;
++        end = p + 1;
++        multiplier = (1.0f + weight) / weight;
++        break;
++      }
++      case kCanvasPathVerbCubic:
++        start = p - 1;
++        c0 = p;
++        c1 = p + 1;
++        end = p + 2;
++        multiplier = 4.0f / 3.0f;
++        break;
++      default:
++        is_curve = false;
++        break;
++    }
++    if (!is_curve) {
++      continue;
++    }
++    const float d = SegmentJitter(site_seed, i, xy, start, c0, c1, end);
++    changed |= BendSegment(xy, start, c0, c1, end, multiplier, d);
++    p = end + 1;
++  }
++  return changed;
++}
++
++}  // namespace ungoogled
+--- /dev/null
++++ b/components/ungoogled/canvas_prerender.h
+@@ -0,0 +1,89 @@
++#ifndef COMPONENTS_UNGOOGLED_CANVAS_PRERENDER_H_
++#define COMPONENTS_UNGOOGLED_CANVAS_PRERENDER_H_
++
++#include <cstddef>
++#include <cstdint>
++#include <optional>
++
++#include "base/component_export.h"
++
++namespace ungoogled {
++
++// Process-wide gates for Canvas2D draw-time noise. This is deliberately
++// independent from the WebGL readback gate.
++COMPONENT_EXPORT(UNGOOGLED) bool CanvasPrerenderNoiseEnabled();
++
++// Activates one text draw's identity/site seed on the current thread.
++class COMPONENT_EXPORT(UNGOOGLED) ScopedCanvasTextJitter {
++ public:
++  explicit ScopedCanvasTextJitter(std::optional<uint64_t> site_seed);
++  ~ScopedCanvasTextJitter();
++
++  ScopedCanvasTextJitter(const ScopedCanvasTextJitter&) = delete;
++  ScopedCanvasTextJitter& operator=(const ScopedCanvasTextJitter&) = delete;
++
++ private:
++  bool prev_active_;
++  uint64_t prev_seed_;
++};
++
++// Captures the origin passed to DrawTextBlobs for one bloberizer. Glyph offsets
++// stored in its runs are local to this origin, including bidi and subrun paths.
++class COMPONENT_EXPORT(UNGOOGLED) ScopedCanvasTextRunOrigin {
++ public:
++  ScopedCanvasTextRunOrigin(float x, float y);
++  ~ScopedCanvasTextRunOrigin();
++
++  ScopedCanvasTextRunOrigin(const ScopedCanvasTextRunOrigin&) = delete;
++  ScopedCanvasTextRunOrigin& operator=(const ScopedCanvasTextRunOrigin&) =
++      delete;
++
++ private:
++  float prev_x_;
++  float prev_y_;
++};
++
++// Applies an occurrence-specific x offset in [-0.5, 0.5) px. The key contains
++// the identity/site seed, glyph id and ORIGINAL quantized absolute glyph
++// position (run origin plus blob-local offset). The same glyph at the same
++// absolute position therefore receives the same offset across shaping runs,
++// bidi reordering, subruns and shadow/foreground passes, without a template.
++COMPONENT_EXPORT(UNGOOGLED)
++void MaybeJitterCanvasGlyphX(const uint16_t* glyphs,
++                             float* positions,
++                             size_t glyph_count,
++                             size_t stride,
++                             bool is_regular_rotation);
++
++// Path-local, geometry-keyed perturbations. No global draw counter or shared
++// identity-wide delta is used.
++COMPONENT_EXPORT(UNGOOGLED)
++float CanvasArcJitter(uint64_t site_seed,
++                      float x,
++                      float y,
++                      float radius,
++                      float start_angle,
++                      float sweep_angle);
++
++inline constexpr uint8_t kCanvasPathVerbMove = 0;
++inline constexpr uint8_t kCanvasPathVerbLine = 1;
++inline constexpr uint8_t kCanvasPathVerbQuad = 2;
++inline constexpr uint8_t kCanvasPathVerbConic = 3;
++inline constexpr uint8_t kCanvasPathVerbCubic = 4;
++inline constexpr uint8_t kCanvasPathVerbClose = 5;
++
++// Moves only curve control points. Endpoints, lines and near-linear curves stay
++// unchanged. Each segment derives its own signed magnitude from the original
++// geometry and verb index. Input is validated completely before modification.
++COMPONENT_EXPORT(UNGOOGLED)
++bool JitterCurveControlPoints(uint64_t site_seed,
++                              float* xy,
++                              size_t point_count,
++                              const uint8_t* verbs,
++                              size_t verb_count,
++                              const float* conic_weights,
++                              size_t conic_count);
++
++}  // namespace ungoogled
++
++#endif  // COMPONENTS_UNGOOGLED_CANVAS_PRERENDER_H_
+--- a/third_party/blink/renderer/core/html/canvas/canvas_async_blob_creator.cc
++++ b/third_party/blink/renderer/core/html/canvas/canvas_async_blob_creator.cc
+@@ -3,6 +3,8 @@
+ // found in the LICENSE file.
+ 
+ #include "third_party/blink/renderer/core/html/canvas/canvas_async_blob_creator.h"
++
++#include <optional>
+ 
+ #include "base/location.h"
+ #include "base/metrics/histogram_functions.h"
+@@ -143,14 +145,16 @@
+     ToBlobFunctionType function_type,
+     base::TimeTicks start_time,
+     ExecutionContext* context,
+-    ScriptPromiseResolver<Blob>* resolver)
++    ScriptPromiseResolver<Blob>* resolver,
++    bool is_canvas_2d)
+     : CanvasAsyncBlobCreator(image,
+                              options,
+                              function_type,
+                              nullptr,
+                              start_time,
+                              context,
+-                             resolver) {}
++                             resolver,
++                             is_canvas_2d) {}
+ 
+ CanvasAsyncBlobCreator::CanvasAsyncBlobCreator(
+     scoped_refptr<StaticBitmapImage> image,
+@@ -159,11 +163,13 @@
+     V8BlobCallback* callback,
+     base::TimeTicks start_time,
+     ExecutionContext* context,
+-    ScriptPromiseResolver<Blob>* resolver)
++    ScriptPromiseResolver<Blob>* resolver,
++    bool is_canvas_2d)
+     : fail_encoder_initialization_for_test_(false),
+       enforce_idle_encoding_for_test_(false),
+       context_(context),
+       function_type_(function_type),
++      is_canvas_2d_(is_canvas_2d),
+       start_time_(start_time),
+       static_bitmap_image_loaded_(false),
+       callback_(callback),
+@@ -242,12 +248,15 @@
+     std::unique_ptr<ImageDataBuffer> buffer,
+     ImageEncodingMimeType mime_type,
+     const double& quality,
+-    Vector<unsigned char>* encoded_image) {
++    Vector<unsigned char>* encoded_image,
++    bool is_canvas_2d) {
+   CHECK(encoded_image);
+   if (!buffer) {
+     return false;
+   }
+-  return buffer->EncodeImage(mime_type, quality, encoded_image);
++  return buffer->EncodeImage(
++      mime_type, quality, encoded_image,
++      is_canvas_2d ? std::nullopt : std::optional<uint64_t>(0));
+ }
+ 
+ // Before the blob itself is created, we need to encode the image.
+@@ -302,7 +311,7 @@
+       // So we just directly encode images on the worker thread.
+       Vector<unsigned char> encoded_image;
+       if (!EncodeImage(ImageDataBuffer::Create(src_data_), mime_type_, quality,
+-                       &encoded_image)) {
++                       &encoded_image, is_canvas_2d_)) {
+         context_->GetTaskRunner(TaskType::kCanvasBlobSerialization)
+             ->PostTask(
+                 FROM_HERE,
+@@ -325,7 +334,7 @@
+                          &CanvasAsyncBlobCreator::EncodeImageOnEncoderThread,
+                          MakeCrossThreadHandle(this), parent_frame_task_runner_,
+                          skia_image_, ImageDataBuffer::Create(src_data_),
+-                         mime_type_, quality));
++                         mime_type_, quality, is_canvas_2d_));
+     }
+   } else {
+     // Progressive encoding case, see (1) in function comment.
+@@ -487,11 +496,12 @@
+     sk_sp<SkImage> skia_image,
+     std::unique_ptr<ImageDataBuffer> data_buffer,
+     ImageEncodingMimeType mime_type,
+-    double quality) {
++    double quality,
++    bool is_canvas_2d) {
+   DCHECK(!IsMainThread());
+   Vector<unsigned char> encoded_image;
+-  if (!EncodeImage(std::move(data_buffer), mime_type, quality,
+-                   &encoded_image)) {
++  if (!EncodeImage(std::move(data_buffer), mime_type, quality, &encoded_image,
++                   is_canvas_2d)) {
+     PostCrossThreadTask(
+         *task_runner, FROM_HERE,
+         CrossThreadBindOnce(
+--- a/third_party/blink/renderer/core/html/canvas/canvas_async_blob_creator.h
++++ b/third_party/blink/renderer/core/html/canvas/canvas_async_blob_creator.h
+@@ -53,14 +53,16 @@
+                          ToBlobFunctionType function_type,
+                          base::TimeTicks start_time,
+                          ExecutionContext*,
+-                         ScriptPromiseResolver<Blob>*);
++                         ScriptPromiseResolver<Blob>*,
++                         bool is_canvas_2d = false);
+   CanvasAsyncBlobCreator(scoped_refptr<StaticBitmapImage>,
+                          const ImageEncodeOptions*,
+                          ToBlobFunctionType,
+                          V8BlobCallback*,
+                          base::TimeTicks start_time,
+                          ExecutionContext*,
+-                         ScriptPromiseResolver<Blob>* = nullptr);
++                         ScriptPromiseResolver<Blob>* = nullptr,
++                         bool is_canvas_2d = false);
+   virtual ~CanvasAsyncBlobCreator();
+ 
+   // Methods are virtual for mocking in unit tests
+@@ -107,6 +109,9 @@
+ 
+   ImageEncodingMimeType mime_type_;
+   ToBlobFunctionType function_type_;
++  // Canvas2D fingerprints drawing before rasterization, so its exports must not
++  // apply the legacy pixel noise. Other context types retain their old path.
++  bool is_canvas_2d_;
+ 
+   // Chrome metrics use
+   base::TimeTicks start_time_;
+@@ -125,7 +130,8 @@
+   static bool EncodeImage(std::unique_ptr<ImageDataBuffer>,
+                           ImageEncodingMimeType,
+                           const double& quality,
+-                          Vector<unsigned char>* encoded_image);
++                          Vector<unsigned char>* encoded_image,
++                          bool is_canvas_2d);
+ 
+   // PNG, JPEG
+   bool InitializeEncoder(double quality);
+@@ -138,7 +144,8 @@
+       sk_sp<SkImage>,
+       std::unique_ptr<ImageDataBuffer>,
+       ImageEncodingMimeType,
+-      double quality);
++      double quality,
++      bool is_canvas_2d);
+ 
+   void IdleTaskStartTimeoutEvent(double quality);
+   void IdleTaskCompleteTimeoutEvent();
+--- a/third_party/blink/renderer/core/html/canvas/html_canvas_element.cc
++++ b/third_party/blink/renderer/core/html/canvas/html_canvas_element.cc
+@@ -31,6 +31,7 @@
+ 
+ #include <limits>
+ #include <memory>
++#include <optional>
+ #include <utility>
+ #include <vector>
+ 
+@@ -1349,13 +1350,14 @@
+     // creating the ImageDataBuffer when the fingerprint switch is enabled.
+     const base::CommandLine* command_line =
+         base::CommandLine::ForCurrentProcess();
+-    if (!from_bridge && (command_line->HasSwitch(switches::kFingerprint) && !command_line->HasSwitch("cc-no-farble")) &&
+-        // clearcote: this snapshot path is rendering-context agnostic -- a WebGL canvas's
+-        // toDataURL() lands here too. Only the 2D case follows the canvas-noise toggle;
+-        // everything else stays on the process-wide gate.
+-        ((RenderingContext() && RenderingContext()->IsRenderingContext2D())
+-             ? ungoogled::CanvasNoiseEnabled()
+-             : ungoogled::FingerprintNoiseEnabled())) {
++    const bool is_canvas_2d =
++        RenderingContext() && RenderingContext()->IsRenderingContext2D();
++    // Canvas2D noise is applied before rasterization (221). Keep this snapshot
++    // farble only for WebGL/other contexts, whose backing store is natural.
++    if (!from_bridge && !is_canvas_2d &&
++        (command_line->HasSwitch(switches::kFingerprint) &&
++         !command_line->HasSwitch("cc-no-farble")) &&
++        ungoogled::FingerprintNoiseEnabled()) {
+       // Per-site farbling: derive the seed from this canvas's eTLD+1.
+       const SecurityOrigin* origin =
+           GetExecutionContext() ? GetExecutionContext()->GetSecurityOrigin()
+@@ -1406,7 +1408,9 @@
+     if (!data_buffer)
+       return String("data:,");
+ 
+-    String data_url = data_buffer->ToDataURL(encoding_mime_type, quality);
++    String data_url = data_buffer->ToDataURL(
++        encoding_mime_type, quality,
++        is_canvas_2d ? std::nullopt : std::optional<uint64_t>(0));
+     base::TimeDelta elapsed_time = base::TimeTicks::Now() - start_time;
+     float sqrt_pixels =
+         std::sqrt(image_bitmap->width()) * std::sqrt(image_bitmap->height());
+@@ -1517,7 +1521,8 @@
+     async_creator = MakeGarbageCollected<CanvasAsyncBlobCreator>(
+         image_bitmap, options,
+         CanvasAsyncBlobCreator::kHTMLCanvasToBlobCallback, callback, start_time,
+-        GetExecutionContext());
++        GetExecutionContext(), nullptr,
++        RenderingContext() && RenderingContext()->IsRenderingContext2D());
+   }
+ 
+   if (async_creator) {
+--- a/third_party/blink/renderer/core/offscreencanvas/offscreen_canvas.cc
++++ b/third_party/blink/renderer/core/offscreencanvas/offscreen_canvas.cc
+@@ -439,7 +439,7 @@
+     auto* execution_context = ExecutionContext::From(script_state);
+     auto* async_creator = MakeGarbageCollected<CanvasAsyncBlobCreator>(
+         image_bitmap, options, function_type, start_time, execution_context,
+-        resolver);
++        resolver, context_->IsRenderingContext2D());
+     async_creator->ScheduleAsyncBlobCreation(options->quality());
+     return resolver->Promise();
+   }
+--- a/third_party/blink/renderer/modules/canvas/canvas2d/base_rendering_context_2d.cc
++++ b/third_party/blink/renderer/modules/canvas/canvas2d/base_rendering_context_2d.cc
+@@ -27,6 +27,7 @@
+ #include "cc/paint/paint_flags.h"
+ #include "cc/paint/paint_image.h"
+ #include "cc/paint/record_paint_canvas.h"
++#include "components/ungoogled/canvas_prerender.h"
+ #include "components/ungoogled/ungoogled_switches.h"
+ #include "components/ungoogled/farble_seed.h"
+ #include <cstring>
+@@ -439,6 +440,21 @@
+   return true;
+ }
+ 
++std::optional<uint64_t> BaseRenderingContext2D::CanvasPrerenderSeed() {
++  if (!ungoogled::CanvasPrerenderNoiseEnabled()) {
++    return std::nullopt;
++  }
++  if (auto* bridge = blink::canvas_bridge::CanvasBridgeClient::Get();
++      bridge && BridgeAllowedForThisContext()) {
++    return std::nullopt;
++  }
++  const SecurityOrigin* origin =
++      GetTopExecutionContext() ? GetTopExecutionContext()->GetSecurityOrigin()
++                               : nullptr;
++  return ungoogled::GetFarbleSeed64(origin ? origin->RegistrableDomain().Utf8()
++                                           : std::string());
++}
++
+ ImageData* BaseRenderingContext2D::getImageDataInternal(
+     int sx,
+     int sy,
+@@ -581,8 +597,7 @@
+     return nullptr;
+ 
+   // clearcote canvas bridge: when a remote real-GPU host is connected, return
+-  // its authentic pixels for this region instead of the local render (and skip
+-  // the local farble below; the bridge pixels are ground truth).
++  // its authentic pixels for this region instead of the local render.
+   if (auto* bridge = blink::canvas_bridge::CanvasBridgeClient::Get();
+       bridge && bridge->Connected() && BridgeAllowedForThisContext()) {
+     SkPixmap bridge_pixmap = image_data->GetSkPixmap();
+@@ -616,18 +631,6 @@
+       SkIRect bounds =
+           snapshot->PaintImageForCurrentFrame().GetSkImageInfo().bounds();
+       DCHECK(!bounds.intersect(SkIRect::MakeXYWH(sx, sy, sw, sh)));
+-    }
+-
+-    const base::CommandLine* command_line = base::CommandLine::ForCurrentProcess();
+-    if (read_pixels_successful && (command_line->HasSwitch(switches::kFingerprint) && !command_line->HasSwitch("cc-no-farble")) &&
+-        ungoogled::CanvasNoiseEnabled()) {
+-      // Per-site farbling: derive the seed from this context's eTLD+1.
+-      const SecurityOrigin* origin =
+-          GetTopExecutionContext() ? GetTopExecutionContext()->GetSecurityOrigin()
+-                                   : nullptr;
+-      uint64_t effective_seed = ungoogled::GetFarbleSeed64(
+-          origin ? origin->RegistrableDomain().Utf8() : std::string());
+-      StaticBitmapImage::ShuffleSubchannelColorData(image_data_pixmap.addr(), image_data_pixmap.info(), sx, sy, effective_seed);
+     }
+   }
+ 
+@@ -1222,11 +1225,16 @@
+     location.set_x(location.x() / ClampTo<float>(width / font_width));
+   }
+ 
++  const std::optional<uint64_t> prerender_seed = CanvasPrerenderSeed();
++  if (prerender_seed) {
++    bounds.Outset(0.5f);
++  }
+   Draw<OverdrawOp::kNone>(
+       /*draw_func=*/
+       [font, text = std::move(text), direction, bidi_override, location,
+-       run_start, run_end, canvas, &text_painter](MemoryManagedPaintCanvas* c,
+-                                                  const cc::PaintFlags* flags) {
++       run_start, run_end, canvas, &text_painter, prerender_seed](
++          MemoryManagedPaintCanvas* c, const cc::PaintFlags* flags) {
++        ungoogled::ScopedCanvasTextJitter text_jitter(prerender_seed);
+         TextRun text_run(text, direction, bidi_override);
+         // Font::DrawType::kGlyphsAndClusters is required for printing to PDF,
+         // otherwise the character to glyph mapping will not be reversible,
+--- a/third_party/blink/renderer/modules/canvas/canvas2d/base_rendering_context_2d.h
++++ b/third_party/blink/renderer/modules/canvas/canvas2d/base_rendering_context_2d.h
+@@ -7,6 +7,7 @@
+ 
+ #include <cstddef>
+ #include <memory>
++#include <optional>
+ #include <utility>
+ 
+ #include "base/byte_size.h"
+@@ -316,6 +317,10 @@
+   }
+   SkAlphaType GetAlphaType() const { return color_params_.GetAlphaType(); }
+ 
++  // Draw-time Canvas2D noise seed. An active bridge disables local synthetic
++  // noise so local fallback and remote authentic pixels use the same drawing.
++  std::optional<uint64_t> CanvasPrerenderSeed() override;
++
+  private:
+   virtual bool IsHibernating() const { return false; }
+   virtual CanvasResourceProvider* GetResourceProvider() const { NOTREACHED(); }
+--- a/third_party/blink/renderer/modules/canvas/canvas2d/canvas_2d_recorder_context.cc
++++ b/third_party/blink/renderer/modules/canvas/canvas2d/canvas_2d_recorder_context.cc
+@@ -34,6 +34,7 @@
+ #include "cc/paint/paint_flags.h"
+ #include "cc/paint/paint_image.h"
+ #include "cc/paint/record_paint_canvas.h"
++#include "components/ungoogled/canvas_prerender.h"
+ #include "components/viz/common/resources/shared_image_format_utils.h"
+ #include "media/base/video_frame.h"
+ #include "media/base/video_frame_metadata.h"
+@@ -1591,6 +1592,60 @@
+   Clear();
+ }
+ 
++static_assert(static_cast<uint8_t>(SkPathVerb::kMove) ==
++                      ungoogled::kCanvasPathVerbMove &&
++                  static_cast<uint8_t>(SkPathVerb::kLine) ==
++                      ungoogled::kCanvasPathVerbLine &&
++                  static_cast<uint8_t>(SkPathVerb::kQuad) ==
++                      ungoogled::kCanvasPathVerbQuad &&
++                  static_cast<uint8_t>(SkPathVerb::kConic) ==
++                      ungoogled::kCanvasPathVerbConic &&
++                  static_cast<uint8_t>(SkPathVerb::kCubic) ==
++                      ungoogled::kCanvasPathVerbCubic &&
++                  static_cast<uint8_t>(SkPathVerb::kClose) ==
++                      ungoogled::kCanvasPathVerbClose,
++              "SkPathVerb values changed");
++
++static bool MaybeJitterCanvasPathCurves(SkPath& sk_path, uint64_t site_seed) {
++  constexpr uint32_t kCurveMasks = SkPath::kQuad_SegmentMask |
++                                   SkPath::kConic_SegmentMask |
++                                   SkPath::kCubic_SegmentMask;
++  if (!(sk_path.getSegmentMasks() & kCurveMasks)) {
++    return false;
++  }
++  const SkSpan<const SkPoint> points = sk_path.points();
++  const SkSpan<const SkPathVerb> verbs = sk_path.verbs();
++  const SkSpan<const float> weights = sk_path.conicWeights();
++  std::vector<float> xy;
++  xy.reserve(points.size() * 2);
++  for (const SkPoint& pt : points) {
++    xy.push_back(pt.fX);
++    xy.push_back(pt.fY);
++  }
++  std::vector<uint8_t> verb_bytes;
++  verb_bytes.reserve(verbs.size());
++  for (SkPathVerb verb : verbs) {
++    verb_bytes.push_back(static_cast<uint8_t>(verb));
++  }
++  if (!ungoogled::JitterCurveControlPoints(site_seed, xy.data(), points.size(),
++                                           verb_bytes.data(), verb_bytes.size(),
++                                           weights.data(), weights.size())) {
++    return false;
++  }
++  std::vector<SkPoint> new_points;
++  new_points.reserve(points.size());
++  for (size_t i = 0; i < points.size(); ++i) {
++    new_points.push_back(SkPoint::Make(xy[i * 2], xy[i * 2 + 1]));
++  }
++  SkPath jittered = SkPath::Raw(new_points, verbs, weights,
++                                sk_path.getFillType(), sk_path.isVolatile());
++  if (jittered.isEmpty()) {
++    return false;
++  }
++  sk_path = std::move(jittered);
++  return true;
++}
++
+ void Canvas2DRecorderContext::DrawPathInternal(
+     const CanvasPath& path,
+     CanvasRenderingContext2DState::PaintType paint_type,
+@@ -1632,11 +1687,22 @@
+     return;
+   }
+ 
++  const std::optional<uint64_t> prerender_seed = CanvasPrerenderSeed();
+   if (path.IsArc()) {
+     const auto& arc = path.arc();
++    float arc_radius = arc.radius;
++    if (prerender_seed && arc_radius > 0.0f) {
++      const float jitter = ungoogled::CanvasArcJitter(
++          *prerender_seed, arc.x, arc.y, arc.radius, arc.start_angle_radians,
++          arc.sweep_angle_radians);
++      arc_radius = std::max(arc_radius + jitter, std::min(arc_radius, 0.5f));
++      if (arc_radius != arc.radius) {
++        bounds.Outset(1.0f);
++      }
++    }
+     const SkRect oval =
+-        SkRect::MakeLTRB(arc.x - arc.radius, arc.y - arc.radius,
+-                         arc.x + arc.radius, arc.y + arc.radius);
++        SkRect::MakeLTRB(arc.x - arc_radius, arc.y - arc_radius,
++                         arc.x + arc_radius, arc.y + arc_radius);
+     const float start_degrees =
+         ClampNonFiniteToZero(arc.start_angle_radians * 180 / kPiFloat);
+     const float sweep_degrees =
+@@ -1660,6 +1726,10 @@
+ 
+   SkPath sk_path = path.GetPath().GetSkPath();
+   sk_path.setFillType(fill_type);
++  if (prerender_seed && MaybeJitterCanvasPathCurves(sk_path, *prerender_seed)) {
++    bounds.Outset(1.0f);
++    use_paint_cache = UsePaintCache::kDisabled;
++  }
+ 
+   Draw<OverdrawOp::kNone>(
+       /*draw_func=*/
+--- a/third_party/blink/renderer/modules/canvas/canvas2d/canvas_2d_recorder_context.h
++++ b/third_party/blink/renderer/modules/canvas/canvas2d/canvas_2d_recorder_context.h
+@@ -421,6 +421,10 @@
+   virtual OffscreenCanvas* HostAsOffscreenCanvas() const;
+   const Font* AccessFont(HTMLCanvasElement* canvas);
+ 
++  // Canvas2D contexts override this with their identity/site seed. Other users
++  // of the recorder (for example PaintWorklet) retain natural path rendering.
++  virtual std::optional<uint64_t> CanvasPrerenderSeed() { return std::nullopt; }
++
+   ALWAYS_INLINE CanvasRenderingContext2DState& GetState() const {
+     return *state_stack_.back();
+   }
+--- a/third_party/blink/renderer/platform/fonts/plain_text_painter.cc
++++ b/third_party/blink/renderer/platform/fonts/plain_text_painter.cc
+@@ -8,6 +8,7 @@
+ 
+ #include "base/containers/adapters.h"
+ #include "base/memory_coordinator/utils.h"
++#include "components/ungoogled/canvas_prerender.h"
+ #include "third_party/blink/renderer/platform/fonts/character_range.h"
+ #include "third_party/blink/renderer/platform/fonts/plain_text_node.h"
+ #include "third_party/blink/renderer/platform/fonts/shaping/frame_shape_cache.h"
+@@ -68,6 +69,7 @@
+   const PlainTextNode& node = CreateNode(run, font, /* supports_bidi */ false);
+   gfx::PointF point = location;
+   for (const auto& item : node.ItemList()) {
++    ungoogled::ScopedCanvasTextRunOrigin run_origin(point.x(), point.y());
+     ShapeResultBloberizer::FillGlyphsNG bloberizer(
+         font.GetFontDescription(), item.Text(), 0, item.Length(),
+         item.EnsureView(),
+@@ -111,6 +113,8 @@
+   const FontDescription& font_desc = font.GetFontDescription();
+ 
+   if (!is_sub_run && !node.ContainsRtlItems()) [[likely]] {
++    ungoogled::ScopedCanvasTextRunOrigin run_origin(curr_point.x(),
++                                                    curr_point.y());
+     STACK_UNINITIALIZED ShapeResultBloberizer::FillGlyphs bloberizer(
+         font_desc, node, blob_type);
+     DrawTextBlobs(bloberizer.Blobs(), canvas, curr_point, flags);
+@@ -135,15 +139,18 @@
+       range = sub_node.ComputeCharacterRange(subrun_from, subrun_to);
+     }
+ 
++    if (is_sub_run) [[unlikely]] {
++      // Align the subrun with the point given before capturing the origin that
++      // DrawTextBlobs will add to every blob-local glyph offset.
++      curr_point.Offset(-range.start, 0);
++    }
++    ungoogled::ScopedCanvasTextRunOrigin run_origin(curr_point.x(),
++                                                    curr_point.y());
+     // STACK_UNINITIALIZED fixes regression with
+     // -ftrivial-auto-var-init=pattern. See crbug.com/1055652.
+     STACK_UNINITIALIZED ShapeResultBloberizer::FillGlyphsNG bloberizer(
+         font_desc, item.Text(), subrun_from, subrun_to, item.EnsureView(),
+         blob_type);
+-    if (is_sub_run) [[unlikely]] {
+-      // Align the subrun with the point given.
+-      curr_point.Offset(-range.start, 0);
+-    }
+     DrawTextBlobs(bloberizer.Blobs(), canvas, curr_point, flags);
+ 
+     if (is_sub_run) [[unlikely]] {
+--- a/third_party/blink/renderer/platform/fonts/shaping/shape_result_bloberizer.cc
++++ b/third_party/blink/renderer/platform/fonts/shaping/shape_result_bloberizer.cc
+@@ -12,6 +12,7 @@
+ #include "base/logging.h"
+ #include "base/strings/to_string.h"
+ #include "cc/paint/paint_canvas.h"
++#include "components/ungoogled/canvas_prerender.h"
+ #include "third_party/blink/renderer/platform/fonts/font.h"
+ #include "third_party/blink/renderer/platform/fonts/plain_text_node.h"
+ #include "third_party/blink/renderer/platform/fonts/shaping/shape_result.h"
+@@ -204,6 +205,10 @@
+ 
+   std::ranges::copy(pending_glyphs_, buffer.glyphs);
+   std::ranges::copy(pending_offsets_, buffer.pos);
++  ungoogled::MaybeJitterCanvasGlyphX(
++      buffer.glyphs, buffer.pos, run_size,
++      HasPendingVerticalOffsets() ? 2u : 1u,
++      pending_canvas_rotation_ == CanvasRotationInVertical::kRegular);
+   pending_glyphs_.Shrink(0);
+   pending_offsets_.Shrink(0);
+ }
+--- a/third_party/blink/renderer/platform/graphics/image_data_buffer.cc
++++ b/third_party/blink/renderer/platform/graphics/image_data_buffer.cc
+@@ -131,24 +131,32 @@
+   return gfx::SkPixmapToSpan(pixmap_);
+ }
+ 
+-bool ImageDataBuffer::EncodeImage(const ImageEncodingMimeType mime_type,
+-                                  const double& quality,
+-                                  Vector<unsigned char>* encoded_image,
+-                                  uint64_t effective_seed) const {
+-  const base::CommandLine* command_line = base::CommandLine::ForCurrentProcess();
+-  if ((command_line->HasSwitch(switches::kFingerprint) && !command_line->HasSwitch("cc-no-farble"))) {
+-    // shuffle subchannel color data within the pixmap, keyed by the per-site
+-    // seed threaded in from the caller (0 = global fallback).
+-    StaticBitmapImage::ShuffleSubchannelColorData(pixmap_.writable_addr(), pixmap_.info(), 0, 0, effective_seed);
++bool ImageDataBuffer::EncodeImage(
++    const ImageEncodingMimeType mime_type,
++    const double& quality,
++    Vector<unsigned char>* encoded_image,
++    std::optional<uint64_t> effective_seed) const {
++  const base::CommandLine* command_line =
++      base::CommandLine::ForCurrentProcess();
++  if (effective_seed && command_line->HasSwitch(switches::kFingerprint) &&
++      !command_line->HasSwitch("cc-no-farble")) {
++    // Non-2D callers retain the legacy export noise. Canvas2D passes nullopt
++    // because its fingerprint is already present in the final backing store.
++    StaticBitmapImage::ShuffleSubchannelColorData(
++        pixmap_.writable_addr(), pixmap_.info(), 0, 0, *effective_seed);
+   }
+-  return ImageEncoder::Encode(encoded_image, pixmap_, mime_type, quality, effective_seed);
++  return ImageEncoder::Encode(encoded_image, pixmap_, mime_type, quality,
++                              effective_seed);
+ }
+ 
+-String ImageDataBuffer::ToDataURL(const ImageEncodingMimeType mime_type,
+-                                  const double& quality) const {
++String ImageDataBuffer::ToDataURL(
++    const ImageEncodingMimeType mime_type,
++    const double& quality,
++    std::optional<uint64_t> effective_seed) const {
+   DCHECK(is_valid_);
+   Vector<unsigned char> result;
+-  if (!ImageEncoder::Encode(&result, pixmap_, mime_type, quality)) {
++  if (!ImageEncoder::Encode(&result, pixmap_, mime_type, quality,
++                            effective_seed)) {
+     return "data:,";
+   }
+   return StrCat({"data:", ImageEncoderUtils::MimeTypeName(mime_type),
+--- a/third_party/blink/renderer/platform/graphics/image_data_buffer.h
++++ b/third_party/blink/renderer/platform/graphics/image_data_buffer.h
+@@ -30,6 +30,7 @@
+ 
+ #include <cstdint>
+ #include <memory>
++#include <optional>
+ 
+ #include "base/containers/span.h"
+ #include "base/memory/scoped_refptr.h"
+@@ -53,11 +54,12 @@
+   static std::unique_ptr<ImageDataBuffer> Create(const SkPixmap&);
+ 
+   String ToDataURL(const ImageEncodingMimeType mime_type,
+-                   const double& quality) const;
++                   const double& quality,
++                   std::optional<uint64_t> effective_seed = 0) const;
+   bool EncodeImage(const ImageEncodingMimeType mime_type,
+                    const double& quality,
+                    Vector<unsigned char>* encoded_image,
+-                   uint64_t effective_seed = 0) const;
++                   std::optional<uint64_t> effective_seed = 0) const;
+ 
+   base::span<const uint8_t> PixelData() const;
+ 
+--- a/third_party/blink/renderer/platform/image-encoders/image_encoder.cc
++++ b/third_party/blink/renderer/platform/image-encoders/image_encoder.cc
+@@ -46,11 +46,12 @@
+                           const SkPixmap& src,
+                           ImageEncodingMimeType mime_type,
+                           double quality,
+-                          uint64_t effective_seed) {
+-  if (RuntimeEnabledFeatures::FingerprintingCanvasImageDataNoiseEnabled()) {
+-    // shuffle subchannel color data within the pixmap, keyed by the per-site
+-    // seed threaded in from the caller (0 = global fallback).
+-    StaticBitmapImage::ShuffleSubchannelColorData(src.writable_addr(), src.info(), 0, 0, effective_seed);
++                          std::optional<uint64_t> effective_seed) {
++  if (effective_seed &&
++      RuntimeEnabledFeatures::FingerprintingCanvasImageDataNoiseEnabled()) {
++    // Canvas2D passes nullopt; other callers retain the legacy default seed 0.
++    StaticBitmapImage::ShuffleSubchannelColorData(
++        src.writable_addr(), src.info(), 0, 0, *effective_seed);
+   }
+   switch (mime_type) {
+     case kMimeTypeJpeg: {
+--- a/third_party/blink/renderer/platform/image-encoders/image_encoder.h
++++ b/third_party/blink/renderer/platform/image-encoders/image_encoder.h
+@@ -6,6 +6,7 @@
+ #define THIRD_PARTY_BLINK_RENDERER_PLATFORM_IMAGE_ENCODERS_IMAGE_ENCODER_H_
+ 
+ #include <cstdint>
++#include <optional>
+ 
+ #include "base/check_op.h"
+ #include "base/memory/raw_ptr.h"
+@@ -67,7 +68,7 @@
+                      const SkPixmap& src,
+                      ImageEncodingMimeType mime_type,
+                      double quality,
+-                     uint64_t effective_seed = 0);
++                     std::optional<uint64_t> effective_seed = 0);
+ 
+   static int MaxDimension(ImageEncodingMimeType mime_type);
+ 

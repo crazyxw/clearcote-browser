@@ -126,13 +126,13 @@
       }
     },
     "060-canvas.patch": {
-      "surface": "Canvas 2D fingerprint spoofing: deterministic per-eTLD+1, content-keyed sparse LSB perturbation of getImageData/toDataURL/toBlob pixel readback (FNV-1a content hash + xorshift64 keyed by the farble seed), plus optional real-GPU canvas-bridge pixel/metrics passthrough and measureText coherence (noise",
+      "surface": "Canvas 2D integration baseline and measureText coherence. Its original content-keyed sparse LSB readback/export perturbation is superseded by 221-canvas-prerender-noise.patch, which moves fingerprinting to deterministic draw-time text and curve geometry.",
       "windows_only": false,
       "markers": [],
       "runtime": {
-        "surface": "Canvas 2D pixel readback (CanvasRenderingContext2D.getImageData / HTMLCanvasElement.toDataURL) — canvas fingerprint",
+        "surface": "Final-series Canvas 2D flat-fill readback and measureText coherence",
         "probe": "(() => { const c=document.createElement('canvas'); c.width=200; c.height=200; const g=c.getContext('2d'); g.fillStyle='rgb(128,128,128)'; g.fillRect(0,0,200,200); const read=()=>Array.from(g.getImageData(0,0,200,200).data); const a=read(), b=read(); let diff=0, alphaChanged=0, maxDelta=0, stable=true; for(let i=0;i<a.length;i+=4){ const dr=Math.abs(a[i]-128),dg=Math.abs(a[i+1]-128),db=Math.abs(a[i+2]-128); if(dr||dg||db) diff++; maxDelta=Math.max(maxDelta,dr,dg,db); if(a[i+3]!==255) alphaChanged++; if(a[i]!==b[i]||a[i+1]!==b[i+1]||a[i+2]!==b[i+2]) stable=false; } return {diff, alphaChanged, maxDelta, stable}; })()",
-        "expect": "Correctly patched (launched with --fingerprint=seed --fingerprint-platform=windows): diff is a small NONZERO count (order tens; ~24-70 for a 200x200 canvas per the area/600 clamp), maxDelta === 1 (only the low bit of R/G/B is flipped), alphaChanged === 0 (alpha never touched), and stable === true (identical across repeated reads — deterministic content+site keyed, unlike the old base::RandDouble() impl). Vanilla / patch silently lost: diff === 0 (getImageData returns the exact drawn fill color). A stronger self-contained variant: rendering byte-identical canvas ops on two different eTLD+1 origins yields DIFFERENT toDataURL() (per-site seed) when patched, identical when unpatched."
+        "expect": "With the full patch series, diff === 0, alphaChanged === 0, maxDelta === 0 and stable === true. A nonzero diff means the superseded Canvas2D LSB readback path is still active or 221 is missing. Text/curve entropy and cross-origin decorrelation are witnessed by 221 below; measureText remains truthful on the 1/512 grid."
       }
     },
     "065-canvas-bridge.patch": {
@@ -405,6 +405,16 @@
         "surface": "canvas readback across two registrable domains",
         "probe": "--fingerprint=seed --cc-no-farble: hash a canvas toDataURL on two different sites; repeat without --cc-no-farble.",
         "expect": "Identical hashes with the switch; different hashes without it."
+      }
+    },
+    "221-canvas-prerender-noise.patch": {
+      "surface": "Canvas2D pre-rasterization fingerprinting: stateless per-glyph x offsets and geometry-keyed arc/curve perturbations replace Canvas2D readback/export LSB noise. Glyph keys combine the real DrawTextBlobs run origin with original blob-local positions, including bidi/subruns; cubic control points are checked independently so symmetric S curves cannot cancel. Repeated draws are stable, flat fills/lines stay natural, full/subrect/getImageData/PNG/toBlob/convertToBlob pixels agree exactly, non-2D encoder behavior is preserved, and an enabled Canvas Bridge disables local geometry noise.",
+      "windows_only": false,
+      "markers": [],
+      "runtime": {
+        "surface": "Canvas2D text/curve drawing across repeated draws, origins and noise switches",
+        "probe": "Run with --fingerprint=seed on two registrable domains: (()=>{const draw=()=>{const c=document.createElement('canvas');c.width=240;c.height=90;const x=c.getContext('2d');x.font='18px sans-serif';x.fillStyle='#245';x.fillText('Canvas coherence 0123',7,24);x.strokeStyle='#a30';x.lineWidth=2;x.beginPath();x.moveTo(8,70);x.quadraticCurveTo(45,25,80,68);x.bezierCurveTo(110,85,145,25,175,60);x.stroke();x.beginPath();x.arc(205,35,20,0,Math.PI*1.6);x.stroke();return c;};const a=draw(),b=draw(),w=document.createElement('canvas');w.width=w.height=32;const q=w.getContext('2d');q.fillStyle='#fff';q.fillRect(0,0,32,32);return {repeat:a.toDataURL()===b.toDataURL(),white:q.getImageData(0,0,32,32).data.every(v=>v===255),dataUrl:a.toDataURL()};})() Also run scripts/stealth_coherence.py for the strict single-pixel, subrect, repeated-read and PNG/Blob decode checks.",
+        "expect": "repeat === true and white === true. dataUrl is byte-stable for the same identity/origin and differs with high probability across origins or fingerprint seeds because text/curves are perturbed before rasterization. --cc-no-farble or --disable-canvas-noise removes that draw-time divergence. The coherence gate must report exact zero differences for every Canvas2D readback/export comparison; any nonzero count indicates an old exit-noise path or unstable random state."
       }
     },
     "230-v8-stack-depth-timing.patch": {

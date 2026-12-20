@@ -56,6 +56,8 @@ clearcote's stealth posture rests on **two coherence axes that most anti-detect 
 ### 2.1 — canvas-webgl-gpu
 
 > **GPU ownership (resolves the §2.1-vs-§2.5 contradiction):** there is exactly **ONE** persona GPU, defined in `clearcote-persona-profile`, pinned to **Intel UHD 770 / ANGLE-D3D11** for real-Windows deployment (or ANGLE-SwiftShader for headless runtime). **`webgl-strings-coherent` is the SOLE owner of the UNMASKED string write**; the screen domain's old `webgl-gpu-coherence` is folded into this row (it no longer writes the string, it only reads `Current().gpu`). No two patches write the same getter.
+>
+> **Implemented Canvas2D update (patch `221-canvas-prerender-noise.patch`):** the LSB readback/export design below is superseded. Clearcote now perturbs glyph x positions and arc/curve geometry before rasterization, statelessly keyed by the identity/site seed and original geometry. Glyph keys include the actual `DrawTextBlobs` run origin plus the original blob-local offset, so bidi reordering and subrun splitting do not reset or collide positions. Symmetric S-shaped cubics are evaluated per control point rather than by a cancelling control-point mean. `fillRect`, flat fills and straight lines remain natural; `getImageData`, PNG, `toBlob` and `convertToBlob` exports return the final backing store unchanged. Only Canvas2D callers suppress the legacy encoder noise; WebGL/other contexts and unrelated encoder users retain their existing behavior. An enabled Canvas Bridge disables local geometry noise so remote and local-fallback rendering use the same natural commands.
 
 | Patch | Spoofs | Technique | Real target files | Source ref | Pri | Detection-risk note |
 |---|---|---|---|---|---|---|
