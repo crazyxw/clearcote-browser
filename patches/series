@@ -31,6 +31,7 @@
 200-agent-and-humanized-input.patch
 210-tls-network-persona.patch
 220-no-farble-switch.patch
+230-v8-stack-depth-timing.patch
 900-windows-build-fixes.patch
 905-rc-invoked-guard.patch
 955-webgl-persona-parity.patch

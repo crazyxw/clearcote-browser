@@ -1,0 +1,42 @@
+Clearcote: keep CDP exception-stack capture at the stock depth.
+
+Runtime.enable normally asks V8 to capture up to 200 hidden frames for every
+new Error(). The public Error.stack is later trimmed to Error.stackTraceLimit,
+but the extra capture cost remains measurable and grows linearly with call-stack
+depth, exposing an attached CDP client through timing probes.
+
+Clamp only the frame limit passed to V8 core to its default of 10. Keep the
+inspector's requested limit unchanged for console stack traces, preserve an
+explicit zero request, and leave page-controlled Error.stackTraceLimit semantics
+intact. This also covers the detailed-stack path used when the page deletes
+Error.stackTraceLimit.
+
+--- a/v8/src/inspector/v8-debugger.cc
++++ b/v8/src/inspector/v8-debugger.cc
+@@ -32,6 +32,12 @@
+ static const size_t kMaxAsyncTaskStacks = 8 * 1024;
+ static const size_t kMaxExternalParents = 1 * 1024;
+ static const int kNoBreakpointId = 0;
++
++// Keep inspector-driven exception capture at V8's default depth. Capturing
++// up to 200 hidden frames after Runtime.enable makes new Error() cost grow
++// with call-stack depth, exposing CDP through timing even when Error.stack
++// is trimmed back to Error.stackTraceLimit.
++static const int kClearcoteUncaughtExceptionFrameLimit = 10;
+
+ template <typename Map>
+ void cleanupExpiredWeakPointers(Map& map) {
+@@ -1100,7 +1106,12 @@
+         m_maxCallStackSizeToCapture = pair.second;
+       }
+     }
++    // Clamp only the V8-core exception capture limit. Keep the inspector
++    // member unchanged for console stack traces, and preserve a requested
++    // limit of zero (which disables capture above).
+     m_isolate->SetCaptureStackTraceForUncaughtExceptions(
+-        m_maxCallStackSizeToCapture > 0, m_maxCallStackSizeToCapture);
++        m_maxCallStackSizeToCapture > 0,
++        std::min(m_maxCallStackSizeToCapture,
++                 kClearcoteUncaughtExceptionFrameLimit));
+   }
+ }

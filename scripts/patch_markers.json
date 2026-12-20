@@ -407,6 +407,16 @@
         "expect": "Identical hashes with the switch; different hashes without it."
       }
     },
+    "230-v8-stack-depth-timing.patch": {
+      "surface": "Keeps V8's inspector-driven hidden exception-stack capture at the stock 10-frame limit after Runtime.enable, removing the new Error() depth-linear timing side channel without changing Console stack capture.",
+      "windows_only": false,
+      "markers": [],
+      "runtime": {
+        "surface": "new Error() creation cost at JavaScript call depths 10, 50, 100 and 200 while a CDP client has Runtime enabled",
+        "probe": "Attach CDP and call Runtime.enable. At each recursion depth, create 80 Error objects at the deepest frame and divide elapsed time by 80; take the median of 11 samples per depth and linearly regress the four per-Error microsecond costs against depth. Repeat for three rounds and also with Error.stackTraceLimit deleted. The stack_depth_timing.html regression page implements this probe.",
+        "expect": "Correctly patched: no repeatable depth-linear signal (the regression page reports is_crawler=false); deleting Error.stackTraceLimit does not reveal one either, and CDP exceptionDetails still carries a stack of at most 10 frames. Unpatched automated Chromium captures up to 200 hidden frames and typically satisfies r2 > 0.85, slope >= 0.005 us/frame and spread >= 0.05 us in at least two of three rounds. Explicitly setting Error.stackTraceLimit=200 must still produce the page-requested deep capture."
+      }
+    },
     "900-windows-build-fixes.patch": {
       "surface": "Windows-cross-build enabler only: makes the cross-compiled Windows chrome.exe/chrome.dll actually compile and link (routes .rc through rc/rc.py in tool_wrapper.py, sets clang_rt.builtins libname for is_win, defines the missing UIAutomationCore CLSID_CUIAutomationClientInfoSource so uuid.lib links, a",
       "windows_only": true,
