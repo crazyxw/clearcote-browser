@@ -1,0 +1,39 @@
+clearcote-959: fix the macOS gn gen failure with safe_browsing_mode=0. Build fix only, no
+behavior change.
+
+chrome/common/safe_browsing/BUILD.gn defines archive_analyzer_results and
+disk_image_type_sniffer_mac only inside if (safe_browsing_mode != 0), but chrome/test's
+is_mac deps block referenced both unconditionally. With the ungoogled safe_browsing_mode=0
+config that aborts gn gen with "Unresolved dependencies" on macOS only -- Windows/Linux
+never walk this mac-only block, which is why the published builds don't hit it.
+
+Gate the two references on safe_browsing_mode != 0, matching the other places in this file
+that already condition safe_browsing deps on the mode. safe_browsing_mode stays 0; only
+the unit_tests target's dependency declarations change (unit_tests is not part of the
+shipped browser).
+
+--- a/chrome/test/BUILD.gn
++++ b/chrome/test/BUILD.gn
+@@ -8038,8 +8038,6 @@
+       "//chrome/browser/mac:unit_tests",
+       "//chrome/browser/renderer_host:history_swiper",
+       "//chrome/common/notifications",
+-      "//chrome/common/safe_browsing:archive_analyzer_results",
+-      "//chrome/common/safe_browsing:disk_image_type_sniffer_mac",
+       "//chrome/services/mac_notifications:unit_tests",
+       "//chrome/services/mac_notifications/public/mojom",
+       "//chrome/utility/safe_browsing",
+@@ -8049,6 +8047,13 @@
+       "//media/capture:test_support",
+       "//ui/events/devices:test_support",
+     ]
++
++    if (safe_browsing_mode != 0) {
++      deps += [
++        "//chrome/common/safe_browsing:archive_analyzer_results",
++        "//chrome/common/safe_browsing:disk_image_type_sniffer_mac",
++      ]
++    }
+
+     # The test fetches resources which means Mac need the app bundle to exist
+     # on disk so it can pull from it.

@@ -447,6 +447,16 @@
         "expect": "Advertised == gettable; MAX_ELEMENT_INDEX == 4294967294 (persona default) even on a GPU-less host."
       }
     },
+    "959-macos-unit-tests-safe-browsing-fix.patch": {
+      "surface": "macOS build-only fix: gates chrome/test's archive_analyzer_results and disk_image_type_sniffer_mac dependencies on safe_browsing_mode != 0, matching the targets' definitions under the de-Googled configuration.",
+      "windows_only": false,
+      "markers": [],
+      "runtime": {
+        "surface": "macOS GN dependency graph generation with safe_browsing_mode=0; no shipped-browser runtime surface",
+        "probe": "On macOS, prepare the pinned Chromium tree and run gn gen out/Default with the normal Clearcote/ungoogled args, including safe_browsing_mode=0, so chrome/test/BUILD.gn is loaded.",
+        "expect": "gn gen succeeds. Without this patch it fails with unresolved dependencies on //chrome/common/safe_browsing:archive_analyzer_results and :disk_image_type_sniffer_mac because both targets are defined only when safe_browsing_mode != 0. The unit_tests target is not part of the shipped browser."
+      }
+    },
     "960-r13-fixes.patch": {
       "surface": "Removes the fakeShadowRoot attribute from Element.prototype (the C++ accessor stays) and moves the persona's Chrome version pool, default full version and Edge UA version to the 151 line.",
       "windows_only": false,

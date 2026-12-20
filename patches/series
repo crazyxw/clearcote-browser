@@ -35,6 +35,7 @@
 900-windows-build-fixes.patch
 905-rc-invoked-guard.patch
 955-webgl-persona-parity.patch
+959-macos-unit-tests-safe-browsing-fix.patch
 960-r13-fixes.patch
 961-client-hint-dpr-coherence.patch
 962-persona-dpr-and-pointer-coherence.patch
