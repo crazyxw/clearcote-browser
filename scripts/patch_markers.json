@@ -457,6 +457,16 @@
         "expect": "gn gen succeeds. Without this patch it fails with unresolved dependencies on //chrome/common/safe_browsing:archive_analyzer_results and :disk_image_type_sniffer_mac because both targets are defined only when safe_browsing_mode != 0. The unit_tests target is not part of the shipped browser."
       }
     },
+    "960-macos-screen-ai-link-fix.patch": {
+      "surface": "macOS link-only fix: removes the dead Screen AI sandbox setup branch when enable_screen_ai_service=false so chrome_content_browser_client.cc no longer references the omitted ScreenAIInstallState implementation.",
+      "windows_only": false,
+      "markers": [],
+      "runtime": {
+        "surface": "macOS Chromium Framework final link with Screen AI disabled; no enabled-feature runtime surface",
+        "probe": "On macOS, build the chrome target with the normal Clearcote/ungoogled configuration, where ungoogled's disable-ai.patch sets enable_screen_ai_service=false.",
+        "expect": "The Chromium Framework and browser link successfully. Without this patch the final link has an undefined ScreenAIInstallState::GetInstance() symbol because chrome/browser/BUILD.gn omits its implementation. Screen AI sandbox requests fall through to the existing return false; speech recognition and on-device translation setup are unchanged."
+      }
+    },
     "960-r13-fixes.patch": {
       "surface": "Removes the fakeShadowRoot attribute from Element.prototype (the C++ accessor stays) and moves the persona's Chrome version pool, default full version and Edge UA version to the 151 line.",
       "windows_only": false,

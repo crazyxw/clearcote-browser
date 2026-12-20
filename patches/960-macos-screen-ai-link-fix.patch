@@ -1,0 +1,43 @@
+clearcote-960: fix the macOS link with Screen AI disabled. Build fix for the
+ungoogled de-Googled configuration; no enabled feature behavior changes.
+
+ungoogled-chromium's disable-ai.patch sets enable_screen_ai_service=false, so
+chrome/browser/BUILD.gn omits screen_ai_install_state and its implementation is
+not linked. Chromium 150's macOS SetupEmbedderSandboxParameters nevertheless
+calls ScreenAIInstallState::GetInstance() unconditionally, causing an undefined
+symbol at the final Chromium Framework link.
+
+Remove the dead Screen AI sandbox setup branch and its include. A request for
+the disabled Screen AI sandbox falls through to the existing `return false`,
+while speech recognition and on-device translation setup remain unchanged.
+
+--- a/chrome/browser/chrome_content_browser_client.cc
++++ b/chrome/browser/chrome_content_browser_client.cc
+@@ -552,7 +552,6 @@
+ #include "chrome/browser/metrics/usage_scenario/chrome_responsiveness_calculator_delegate.h"
+ #include "chrome/browser/new_tab_page/new_tab_page_util.h"
+ #include "chrome/browser/picture_in_picture/auto_picture_in_picture_tab_helper.h"
+-#include "chrome/browser/screen_ai/screen_ai_install_state.h"
+ #include "chrome/browser/search/instant_service.h"
+ #include "chrome/browser/search/instant_service_factory.h"
+ #include "chrome/browser/themes/theme_service.h"
+@@ -8392,19 +8391,5 @@
+     return true;
+   }
+-  if (sandbox_type == sandbox::mojom::Sandbox::kScreenAI) {
+-    // ScreenAI service needs read access to ScreenAI component binary path to
+-    // load it.
+-    base::FilePath screen_ai_binary_path =
+-        screen_ai::ScreenAIInstallState::GetInstance()
+-            ->get_component_binary_path();
+-    if (screen_ai_binary_path.empty()) {
+-      VLOG(1) << "Screen AI component not found.";
+-      return false;
+-    }
+-    return serializer->SetParameter(
+-        sandbox::policy::kParamScreenAiComponentPath,
+-        screen_ai_binary_path.value());
+-  }
+   if (sandbox_type == sandbox::mojom::Sandbox::kOnDeviceTranslation) {
+     auto translatekit_binary_path =
+         on_device_translation::ComponentManager::GetInstance()
